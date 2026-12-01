@@ -344,16 +344,100 @@ class Scheduler:
                 continue  # 留在队列，等后续时钟推进再试
 
     # ------------------------------------------------------------------ #
+    # 变更 + 快照（同一把锁内完成，保证回包里的预测与时钟/占卡/预约同源）
+    # ------------------------------------------------------------------ #
+    def submit_and_snapshot(self, gpus: int, duration: int) -> Tuple[Job, dict]:
+        with self._lock:
+            job = self.submit(gpus, duration)
+            return job, self._snapshot_locked()
+
+    def advance_and_snapshot(self, ticks: int) -> dict:
+        with self._lock:
+            self.advance(ticks)
+            return self._snapshot_locked()
+
+    def extend_and_snapshot(self, job_id: int, extra: int) -> Tuple[dict, dict]:
+        with self._lock:
+            decision = self.extend(job_id, extra)
+            return decision, self._snapshot_locked()
+
+    def reset_and_snapshot(self) -> dict:
+        with self._lock:
+            self.reset()
+            return self._snapshot_locked()
+
+    # ------------------------------------------------------------------ #
     # 状态视图
     # ------------------------------------------------------------------ #
     def _projected_starts(self) -> Dict[int, dict]:
-        """为每个 QUEUED 作业估算最早可开跑时刻（基于当前占用的投影，
-        不改变真实状态）。"""
-        shadow = Scheduler(self.nodes)
+        """推算每个 QUEUED 作业实际会在什么时刻、哪个节点开跑。
+
+        做法：把当前状态（时钟、作业、真实占用、队首预约）整体复制到影子
+        调度器，然后严格按“不再提交作业、不再申请延长”的前提，每次只把时钟
+        推进到下一次完工（没有作业变化的刻度直接跳过），让同一套队首预约 /
+        保守回填 / 节点可换规则自行跑下去，记录每个作业被真正启动的时刻与
+        节点。影子调度器与真实调度器共用同一份调度代码，因此预测与真实推进
+        结果一致；真实状态不被修改。
+        """
+        shadow = self._shadow_scheduler()
+        queued_ids = {
+            j.id for j in shadow._ordered_jobs() if j.status is JobStatus.QUEUED
+        }
+        # 这里刻意不再调用 _run_schedule：真实状态在最近一次事件后已经跑过
+        # 调度，若此刻队首刚好是在同一次事件中新接任的队首，它要等下一次
+        # 事件才会开跑。预测必须复刻“只推进到下一次完工”的真实节奏。
+        guard = 0
+        while True:
+            pending = [
+                jid
+                for jid in queued_ids
+                if shadow.jobs[jid].status is JobStatus.QUEUED
+                and jid not in shadow.started
+            ]
+            if not pending:
+                break
+            guard += 1
+            if guard > len(self.jobs) + 2:
+                # 结构上每个排队作业至多在自己的开跑事件被记录一次
+                break
+            # 下一次“作业变化”只可能来自某个在跑作业完工；无在跑作业时
+            # 剩下的排队作业不可能再被推进启动。
+            running_ends = [
+                j.actual_end
+                for j in shadow.jobs.values()
+                if j.status is JobStatus.RUNNING and j.actual_end > shadow.clock
+            ]
+            if not running_ends:
+                break
+            shadow.advance(min(running_ends) - shadow.clock)
+
+        projected: Dict[int, dict] = {}
+        for jid in queued_ids:
+            info = shadow.started.get(jid)
+            if info is None:
+                projected[jid] = {
+                    "start": None,
+                    "node": None,
+                    "node_candidates": [],
+                }
+            else:
+                projected[jid] = {
+                    "start": info["start"],
+                    "node": info["node"],
+                    "node_candidates": info["node_candidates"],
+                }
+        return projected
+
+    def _shadow_scheduler(self) -> "_ProjectionScheduler":
+        """复制当前调度状态（不共享任何可变对象）。"""
+        shadow = _ProjectionScheduler(self.nodes)
         shadow.clock = self.clock
         shadow._next_id = self._next_id
+        shadow.head_reservation = (
+            dict(self.head_reservation) if self.head_reservation else None
+        )
         for jid, job in self.jobs.items():
-            clone = Job(
+            shadow.jobs[jid] = Job(
                 id=job.id,
                 gpus=job.gpus,
                 duration=job.duration,
@@ -362,82 +446,64 @@ class Scheduler:
                 node=job.node,
                 actual_start=job.actual_start,
                 actual_end=job.actual_end,
+                extension_log=[dict(r) for r in job.extension_log],
             )
-            shadow.jobs[jid] = clone
             if job.status is JobStatus.RUNNING:
                 shadow.allocations[job.node].append(
                     (job.actual_start, job.actual_end, job.gpus, job.id)
                 )
-
-        projected: Dict[int, dict] = {}
-        for job in self._ordered_jobs():
-            if job.status is not JobStatus.QUEUED:
-                continue
-            best = shadow._earliest_start_any_node(
-                job.gpus, job.duration, shadow.clock
-            )
-            if best is None:
-                projected[job.id] = {"start": None, "node": None}
-                continue
-            start, _end, node = best
-            projected[job.id] = {"start": start, "node": node}
-            # 把投影占用加进影子调度器，使后续作业的估算考虑前面的排队者
-            shadow.allocations[node].append(
-                (start, start + job.duration, job.gpus, job.id)
-            )
-        return projected
+        return shadow
 
     def snapshot(self) -> dict:
         with self._lock:
-            self._complete_finished()
-            projected = self._projected_starts()
-            queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
-            head_reservation = None
-            if queued:
-                head = queued[0]
-                p = projected[head.id]
-                head_reservation = {
-                    "job_id": head.id,
-                    "earliest_start": p["start"],
-                    "projected_end": (p["start"] + head.duration) if p["start"] is not None else None,
-                    "node_candidates": sorted(
-                        n
-                        for n in self.nodes
-                        if (t := self._earliest_start_on_node(
-                            n, head.gpus, head.duration, self.clock
-                        ))
-                        is not None
-                        and t == p["start"]
-                    ),
-                }
+            return self._snapshot_locked()
 
-            node_views = {}
-            for node, cap in self.nodes.items():
-                intervals = self._intervals(node)
-                used_now = _gpu_load(intervals, self.clock)
-                node_views[node] = {
-                    "capacity": cap,
-                    "used_at_clock": used_now,
-                    "free_at_clock": cap - used_now,
-                    "running": [
-                        {"job_id": jid, "start": s, "end": e, "gpus": g}
-                        for s, e, g, jid in sorted(self.allocations[node])
-                    ],
-                }
+    def _snapshot_locked(self) -> dict:
+        self._complete_finished()
+        projected = self._projected_starts()
+        queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
+        head_reservation = None
+        if queued:
+            head = queued[0]
+            p = projected[head.id]
+            head_reservation = {
+                "job_id": head.id,
+                "earliest_start": p["start"],
+                "projected_end": (p["start"] + head.duration) if p["start"] is not None else None,
+                "projected_node": p["node"],
+                "node_candidates": p["node_candidates"],
+            }
 
-            return {
-                "clock": self.clock,
-                "nodes": node_views,
-                "head_reservation": head_reservation,
-                "jobs": [
-                    {
-                        **job.to_dict(),
-                        "projected_earliest_start": projected.get(job.id, {}).get("start"),
-                        "projected_node": projected.get(job.id, {}).get("node"),
-                    }
-                    for job in self._ordered_jobs()
+        node_views = {}
+        for node, cap in self.nodes.items():
+            intervals = self._intervals(node)
+            used_now = _gpu_load(intervals, self.clock)
+            node_views[node] = {
+                "capacity": cap,
+                "used_at_clock": used_now,
+                "free_at_clock": cap - used_now,
+                "running": [
+                    {"job_id": jid, "start": s, "end": e, "gpus": g}
+                    for s, e, g, jid in sorted(self.allocations[node])
                 ],
             }
+
+        return {
+            "clock": self.clock,
+            "nodes": node_views,
+            "head_reservation": head_reservation,
+            "jobs": [
+                {
+                    **job.to_dict(),
+                    "projected_earliest_start": projected.get(job.id, {}).get("start"),
+                    "projected_node": projected.get(job.id, {}).get("node"),
+                    "projected_node_candidates": projected.get(job.id, {}).get(
+                        "node_candidates", []
+                    ),
+                }
+                for job in self._ordered_jobs()
+            ],
+        }
 
     def reset(self) -> None:
         with self._lock:
@@ -447,3 +513,38 @@ class Scheduler:
                 self.allocations[n].clear()
             self._next_id = 1
             self.head_reservation = None
+
+
+class _ProjectionScheduler(Scheduler):
+    """影子调度器：复制真实状态后按同一套规则向前推演，记录每个排队作业
+    实际会在哪个时刻、哪个节点开跑。只用于预测，绝不回写真实状态。"""
+
+    def __init__(self, nodes: Dict[str, int]):
+        super().__init__(nodes)
+        self.started: Dict[int, dict] = {}
+
+    def _start_job(self, job: Job, node: str, start: int) -> None:
+        if job.id not in self.started:
+            # 回填试探时该作业的区间可能已临时登记，先摘掉再算候选节点
+            own = [iv for iv in self.allocations[node] if iv[3] == job.id]
+            if own:
+                self.allocations[node] = [
+                    iv for iv in self.allocations[node] if iv[3] != job.id
+                ]
+            candidates = sorted(
+                n
+                for n in self.nodes
+                if (t := self._earliest_start_on_node(
+                    n, job.gpus, job.duration, start
+                ))
+                is not None
+                and t == start
+            )
+            if own:
+                self.allocations[node].extend(own)
+            self.started[job.id] = {
+                "start": start,
+                "node": node,
+                "node_candidates": candidates,
+            }
+        super()._start_job(job, node, start)

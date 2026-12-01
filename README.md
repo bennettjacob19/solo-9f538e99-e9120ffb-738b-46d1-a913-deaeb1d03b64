@@ -54,11 +54,26 @@ python3 -m pytest app/test_scheduler.py -v
 
 `GET /state` 关键字段：
 
-- `head_reservation.earliest_start`：队首最早开跑预约；`node_candidates`
-  给出该时刻可行的节点（可能多个，节点可换）。
+- `head_reservation`：队首预约。`earliest_start` 为队首预计开跑时刻，
+  `projected_node` 为按现有规则实际会落到的节点，`node_candidates` 列出该
+  时刻同样可行的全部节点（节点可换）；`projected_end` 为预计完工时刻。
 - 每个作业的 `actual_start / actual_end / node`：实际时间线；
-  QUEUED 作业另有 `projected_earliest_start / projected_node` 投影。
+  QUEUED 作业另有 `projected_earliest_start / projected_node /
+  projected_node_candidates` 预测。
 - `nodes.*.running`：节点上的占用区间 `[start, end)` 与用卡数。
+
+### 预测口径
+
+排队作业的 `projected_*` 由影子调度器推演得到：复制当前时钟、作业、真实占用
+与队首预约，**假定不再提交作业、不再申请延长**，每次只把时钟推进到下一次
+完工（跳过没有作业变化的刻度），让同一套队首预约 / 保守回填 / 节点可换规则
+继续跑，记录每个作业真正被启动的时刻与节点。因此预测会体现“后面的短作业先
+被回填”“回填挤占后队首改走另一节点”等情况，而不是按提交顺序简单贪心。若从
+快照出发逐次推进到下一次完工，实际结果与当时的预测一致。
+
+每次变更接口（提交 / 推进 / 延长 / 重置）在**同一把锁内**完成状态变更并生成
+回包快照，所以回包中的预测与时钟、占卡、预约必然对应同一份调度状态；查询期间
+并发提交或申请延长不会让二者错位。
 
 ## 演练示例（curl）
 
@@ -78,9 +93,9 @@ curl -s -X POST localhost:8000/clock/advance -H 'Content-Type: application/json'
 
 ```
 app/
-  scheduler.py       # 纯调度逻辑（无 Web 依赖），区间可行性 + 保守回填 + 预约约束
+  scheduler.py       # 纯调度逻辑（无 Web 依赖），区间可行性 + 保守回填 + 预约约束 + 影子推演预测
   main.py            # FastAPI 路由与 Pydantic 校验
-  test_scheduler.py  # 17 个自测：纯逻辑 + HTTP(ASGI TestClient)
+  test_scheduler.py  # 23 个自测：纯逻辑 + 预测一致性 + HTTP(ASGI TestClient)
 Dockerfile
 docker-compose.yml
 requirements.txt

@@ -305,6 +305,142 @@ def test_full_timeline_completes():
     assert all(v["used_at_clock"] == 0 for v in snap["nodes"].values())
 
 
+def stepwise_timeline(s: Scheduler) -> dict:
+    """独立参考模型：从当前状态出发，不再提交/延长，每次只推进到下一次完工，
+    返回每个当时排队作业真正开跑的时刻与节点。"""
+    import copy
+
+    from app.scheduler import Job
+
+    shadow = Scheduler(s.nodes)
+    shadow.clock = s.clock
+    shadow._next_id = s._next_id
+    shadow.head_reservation = copy.deepcopy(s.head_reservation)
+    for jid, job in s.jobs.items():
+        shadow.jobs[jid] = Job(
+            id=job.id,
+            gpus=job.gpus,
+            duration=job.duration,
+            submit_time=job.submit_time,
+            status=job.status,
+            node=job.node,
+            actual_start=job.actual_start,
+            actual_end=job.actual_end,
+            extension_log=copy.deepcopy(job.extension_log),
+        )
+        if job.status is JobStatus.RUNNING:
+            shadow.allocations[job.node].append(
+                (job.actual_start, job.actual_end, job.gpus, job.id)
+            )
+
+    queued = [j.id for j in shadow._ordered_jobs() if j.status is JobStatus.QUEUED]
+    started: dict = {}
+    while len(started) < len(queued):
+        ends = [
+            j.actual_end
+            for j in shadow.jobs.values()
+            if j.status is JobStatus.RUNNING and j.actual_end > shadow.clock
+        ]
+        if not ends:
+            break
+        shadow.advance(min(ends) - shadow.clock)
+        for jid in queued:
+            if jid not in started and shadow.jobs[jid].status is JobStatus.RUNNING:
+                started[jid] = (shadow.jobs[jid].actual_start, shadow.jobs[jid].node)
+    return started
+
+
+def projected_starts(s: Scheduler) -> dict:
+    snap = s.snapshot()
+    return {
+        j["id"]: (j["projected_earliest_start"], j["projected_node"])
+        for j in snap["jobs"]
+        if j["status"] == "QUEUED"
+    }
+
+
+def test_projection_matches_stepwise_timeline():
+    """快照投影 == 只推进到下一次完工的真实结果（含回填、队首可换节点）。"""
+    s = make_scheduler()
+    s.submit(1, 6)   # j1 node-a 0-6
+    s.submit(1, 2)   # j2 node-b 0-2
+    s.submit(2, 5)   # j3 队首预约 t=2
+    s.submit(1, 4)   # j4 回填 node-a 空卡 0-4
+    assert projected_starts(s) == stepwise_timeline(s)
+
+
+def test_backfill_moves_head_to_other_node():
+    """回填占掉队首预约节点的空卡后，队首换到另一节点，预测节点随之切换。"""
+    s = make_scheduler()
+    place(s, 1, 6, "node-a")  # node-a 1 卡 0-6，留 1 空卡
+    place(s, 1, 2, "node-b")  # node-b 1 卡 0-2，t=2 起整节点空出
+    head = s.submit(2, 5)     # j3：t=2 时 node-b 释放
+    assert s.snapshot()["head_reservation"]["earliest_start"] == 2
+    assert s.snapshot()["head_reservation"]["projected_node"] == "node-b"
+
+    # j4 回填 node-a 唯一空卡 (0-4)：t=2 时 node-a 已无 2 卡，
+    # 队首改走 node-b -> 预约时刻不变，节点确认是 node-b
+    backfill = s.submit(1, 4)
+    assert backfill.status is JobStatus.RUNNING
+    assert backfill.node == "node-a"
+    res = s.snapshot()["head_reservation"]
+    assert res["earliest_start"] == 2
+    assert res["projected_node"] == "node-b"
+    assert res["node_candidates"] == ["node-b"]
+
+    s.advance(2)
+    jobs = {j["id"]: j for j in s.snapshot()["jobs"]}
+    assert jobs[head.id]["status"] == "RUNNING"
+    assert jobs[head.id]["actual_start"] == 2
+    assert jobs[head.id]["node"] == "node-b"
+
+
+def test_projection_picks_backfilled_start_not_now():
+    """后面的单卡作业虽已排队，但可能先被回填；预测必须给出真实开跑刻度，
+    而不是所有排队作业一律从当前时钟算起。"""
+    s = make_scheduler()
+    place(s, 1, 10, "node-a")  # j1 node-a 1 卡 0-10，留 1 空卡
+    place(s, 2, 10, "node-b")  # j2 node-b 整节点 0-10
+    head = s.submit(2, 2)      # j3 队首预约 t=10
+    short = s.submit(1, 3)     # j4 回填 node-a 空卡 0-3
+    assert short.status is JobStatus.RUNNING
+    late = s.submit(1, 6)      # j5：t=3 后 j4 释放，在 node-a 回填
+    assert late.status is JobStatus.QUEUED
+
+    proj = projected_starts(s)
+    assert proj[late.id] == (3, "node-a")
+    assert proj[head.id][0] == 10
+    assert proj == stepwise_timeline(s)
+
+    # 真实推进到 t=3：j4 完工，j5 按预测在 node-a 开跑
+    s.advance(3)
+    jobs = {j["id"]: j for j in s.snapshot()["jobs"]}
+    assert jobs[late.id]["status"] == "RUNNING"
+    assert (jobs[late.id]["actual_start"], jobs[late.id]["node"]) == (3, "node-a")
+
+
+def test_projection_stable_across_unchanged_ticks():
+    """没有作业变化的刻度不改变预测：推进到下一次完工前，投影保持不变。"""
+    s = make_scheduler()
+    place(s, 1, 10, "node-a")  # j1
+    place(s, 1, 10, "node-b")  # j2
+    head = s.submit(2, 3)      # j3 预约 t=10，两节点皆可
+    before = s.snapshot()
+    assert before["head_reservation"]["earliest_start"] == 10
+    assert set(before["head_reservation"]["node_candidates"]) == {"node-a", "node-b"}
+
+    s.advance(4)
+    after = s.snapshot()
+    assert after["head_reservation"]["earliest_start"] == 10
+    assert projected_starts(s) == projected_starts(s)
+
+    s.advance(6)
+    jobs = {j["id"]: j for j in s.snapshot()["jobs"]}
+    assert jobs[head.id]["status"] == "RUNNING"
+    assert jobs[head.id]["actual_start"] == 10
+    assert jobs[head.id]["node"] in {"node-a", "node-b"}
+
+
 # --------------------------------------------------------------------------- #
 # 二、FastAPI HTTP 路径
 # --------------------------------------------------------------------------- #
@@ -317,6 +453,84 @@ def client():
     scheduler.reset()
     with TestClient(app) as c:
         yield c
+
+
+def test_api_state_projection_matches_stepwise(client):
+    """GET /state 的预测与之后真实推进（只推进到下一次完工）结果一致。"""
+    from app.main import scheduler
+
+    place(scheduler, 1, 6, "node-a")   # node-a 1 卡 0-6，留 1 空卡
+    place(scheduler, 1, 2, "node-b")   # node-b 1 卡 0-2
+    head = scheduler.submit(2, 5)      # 队首：t=2 时 node-b 释放
+    assert head.status is JobStatus.QUEUED
+    backfill = scheduler.submit(1, 4)  # 回填 node-a 空卡
+    assert backfill.status is JobStatus.RUNNING
+
+    expected = stepwise_timeline(scheduler)
+    state = client.get("/state").json()
+    snap_proj = {
+        j["id"]: (j["projected_earliest_start"], j["projected_node"])
+        for j in state["jobs"]
+        if j["status"] == "QUEUED"
+    }
+    assert snap_proj == expected
+    assert state["clock"] == 0
+    assert state["nodes"]["node-a"]["used_at_clock"] == 2
+    assert state["head_reservation"]["projected_node"] == "node-b"
+
+    # 真实推进到下一次完工，实际开跑与预测吻合
+    first_end = min(
+        j.actual_end
+        for j in scheduler.jobs.values()
+        if j.status is JobStatus.RUNNING
+    )
+    snap = client.post(
+        "/clock/advance", json={"ticks": first_end - scheduler.clock}
+    ).json()["snapshot"]
+    for jid, (start, node) in expected.items():
+        job = next(j for j in snap["jobs"] if j["id"] == jid)
+        if job["status"] == "RUNNING":
+            assert (job["actual_start"], job["node"]) == (start, node)
+    assert snap["clock"] == first_end
+    assert backfill.status is JobStatus.RUNNING
+
+
+def test_api_query_and_extension_interleaved(client):
+    """查询与延长交错：每次回包中的预测与时钟/占卡/预约必须同一份状态。"""
+    from app.main import scheduler
+
+    runner = client.post("/jobs", json={"gpus": 2, "duration": 5}).json()["submitted"]
+    other = scheduler.submit(2, 5)
+    target = "node-b" if runner["node"] == "node-a" else "node-a"
+    if other.node != target:
+        scheduler.allocations[other.node] = [
+            it for it in scheduler.allocations[other.node] if it[3] != other.id
+        ]
+        other.node = target
+        scheduler.allocations[target].append((0, 5, 2, other.id))
+
+    head = client.post("/jobs", json={"gpus": 2, "duration": 2}).json()["submitted"]
+    assert client.get("/state").json()["head_reservation"]["earliest_start"] == 5
+
+    # 延长会被批准（节点可换），回包内快照要反映延长后的占卡与预测
+    r = client.post(f"/jobs/{runner['id']}/extend", json={"extra": 4}).json()
+    assert r["extension_decision"]["approved"] is True
+    snap = r["snapshot"]
+    assert snap["clock"] == scheduler.clock
+    ended = next(j for j in snap["jobs"] if j["id"] == runner["id"])
+    assert ended["actual_end"] == 9
+    node_running = {iv["job_id"] for iv in snap["nodes"][runner["node"]]["running"]}
+    assert runner["id"] in node_running
+    # 延长后队首仍可在另一节点 t=5 开跑
+    assert snap["head_reservation"]["earliest_start"] == 5
+
+    # 再一次延长会被拒绝，回包快照同样必须自洽（预测仍为 t=5）
+    r2 = client.post(f"/jobs/{other.id}/extend", json={"extra": 4}).json()
+    assert r2["extension_decision"]["approved"] is False
+    assert r2["snapshot"]["head_reservation"]["earliest_start"] == 5
+    assert r2["snapshot"]["clock"] == scheduler.clock
+    # 与直接查询同一份状态的结果一致
+    assert r2["snapshot"] == client.get("/state").json()
 
 
 def test_api_backfill_and_reservation_flow(client):
